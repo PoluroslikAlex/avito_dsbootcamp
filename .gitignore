@@ -1,0 +1,21 @@
+# Локальные инструменты, модели и результаты экспериментов
+/.tools/
+/answer.csv
+/Данные_для_кандидатов/
+
+# Артефакты Python и виртуальные окружения
+__pycache__/
+*.py[cod]
+/.venv/
+/venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Локальные переменные окружения
+/.env
+
+# Служебные файлы ОС
+Thumbs.db
+Desktop.ini
+.DS_Store
