@@ -1,4 +1,0 @@
--r requirements-classifier.txt
-torch>=2.7,<3
-transformers>=4.51,<6
-safetensors>=0.5,<1

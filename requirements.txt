@@ -1,1 +1,7 @@
 catboost==1.2.8
+scikit-learn==1.10.0
+torch>=2.7,<3
+transformers>=4.51,<6
+safetensors>=0.5,<1
+lightgbm==4.6.0
+xgboost==3.1.3

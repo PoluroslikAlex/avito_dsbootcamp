@@ -62,11 +62,16 @@ def fit(groups, indices):
 
 
 def predict_positions(model, groups, indices):
+    return predict_ensemble_positions([model], groups, indices)
+
+
+def predict_ensemble_positions(models, groups, indices):
     features = [feature for index in indices for feature, _, _ in groups[index]]
     if not features:
         return []
     baseline = np.array([base for index in indices for _, _, base in groups[index]])
-    residual = model.predict(Pool(features, cat_features=[0, 1]))
+    pool = Pool(features, cat_features=[0, 1])
+    residual = np.mean([model.predict(pool) for model in models], axis=0)
     scores = baseline + residual
     positions = []
     offset = 0
@@ -77,21 +82,27 @@ def predict_positions(model, groups, indices):
     return positions
 
 
-def accepted_folds(rows, top):
+def validation_splits(rows, n_splits=5):
     strata = [f"{row['vertical']}-{row['target'] != solve.NONE}" for row in rows]
-    split = StratifiedKFold(5, shuffle=True, random_state=42)
+    split = StratifiedKFold(n_splits, shuffle=True, random_state=42)
+    return split.split(rows, strata)
+
+
+def accepted_folds(rows, top, splits=None):
+    if splits is None:
+        splits = validation_splits(rows)
     raw = [candidates[0] if candidates else (0.0, solve.NONE) for candidates in top]
-    for number, (train, validation) in enumerate(split.split(rows, strata), 1):
+    for number, (train, validation) in enumerate(splits, 1):
         _, thresholds = solve.tune([rows[i] for i in train], [raw[i] for i in train])
         train_accepted = [i for i in train if accepted(rows[i], top[i], thresholds)]
         valid_accepted = [i for i in validation if accepted(rows[i], top[i], thresholds)]
         yield number, train_accepted, valid_accepted
 
 
-def validate(rows, top, groups):
+def validate(rows, top, groups, splits=None, verbose=True):
     baseline = [(0.0, solve.NONE)] * len(rows)
     reranked = list(baseline)
-    for number, train_accepted, valid_accepted in accepted_folds(rows, top):
+    for number, train_accepted, valid_accepted in accepted_folds(rows, top, splits):
         model, training_groups = fit(groups, train_accepted)
         shortlist = []
         for index in valid_accepted:
@@ -101,8 +112,9 @@ def validate(rows, top, groups):
         positions = predict_positions(model, groups, shortlist)
         for index, position in zip(shortlist, positions, strict=True):
             reranked[index] = (1.0, top[index][position][1])
-        print(f"Fold {number}: fit={training_groups} groups, "
-              f"re-ranked={len(shortlist)} accepted chats", flush=True)
+        if verbose:
+            print(f"Fold {number}: fit={training_groups} groups, "
+                  f"re-ranked={len(shortlist)} accepted chats", flush=True)
     return baseline, reranked
 
 
@@ -214,21 +226,13 @@ def read_top(path, rows):
     return [saved[row["chat_id"]] for row in rows]
 
 
-def write_test(args, rows, top, groups):
+def predict_reranked_test(rows, top, groups, test, test_top, original=None):
     raw = [candidates[0] if candidates else (0.0, solve.NONE) for candidates in top]
     _, thresholds = solve.tune(rows, raw)
     train = [i for i in range(len(rows)) if accepted(rows[i], top[i], thresholds)]
     model, _ = fit(groups, train)
-    test = solve.read_dialogs(args.data / "test.csv")
-    test_top = read_top(args.test_top, test)
     test_groups = build_groups(test, test_top)
-    if args.base_answer is not None:
-        with args.base_answer.open(encoding="utf-8-sig", newline="") as file:
-            submitted = list(csv.DictReader(file))
-        original = {row["chat_id"]: row["target_price"] for row in submitted}
-        if len(original) != len(submitted) or original.keys() != {row["chat_id"] for row in test}:
-            raise ValueError("The base answer must cover every test chat ID exactly once")
-    else:
+    if original is None:
         original = {
             row["chat_id"]: top[0][1] if accepted(row, top, thresholds) else solve.NONE
             for row, top in zip(test, test_top, strict=True)
@@ -247,6 +251,20 @@ def write_test(args, rows, top, groups):
     for i, position in zip(shortlist, predict_positions(model, test_groups, shortlist), strict=True):
         predictions[i] = (1.0, test_top[i][position][1])
     changed = sum(row[1] != original[test[i]["chat_id"]] for i, row in enumerate(predictions))
+    return predictions, changed
+
+
+def write_test(args, rows, top, groups):
+    test = solve.read_dialogs(args.data / "test.csv")
+    test_top = read_top(args.test_top, test)
+    original = None
+    if args.base_answer is not None:
+        with args.base_answer.open(encoding="utf-8-sig", newline="") as file:
+            submitted = list(csv.DictReader(file))
+        original = {row["chat_id"]: row["target_price"] for row in submitted}
+        if len(original) != len(submitted) or original.keys() != {row["chat_id"] for row in test}:
+            raise ValueError("The base answer must cover every test chat ID exactly once")
+    predictions, changed = predict_reranked_test(rows, top, groups, test, test_top, original)
     solve.write_predictions(test, predictions, dict.fromkeys(solve.VERTICALS, .5), args.output)
     print(f"Test price fragments changed: {changed}", flush=True)
 
