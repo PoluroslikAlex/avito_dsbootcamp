@@ -95,7 +95,8 @@ def edge_tokens(text, width, reverse=False):
     return tokens + [""] * (width - len(tokens))
 
 
-def candidates(row, extracted=None, include_regex=True, include_context=False):
+def candidates(row, extracted=None, include_regex=True, include_context=False,
+               include_bert_context=False, buyer_only=False, bert_history=1):
     messages = json.loads(row["payload"])
     texts = [message.get("text") or "" for message in messages]
     matches = []
@@ -107,12 +108,33 @@ def candidates(row, extracted=None, include_regex=True, include_context=False):
             if extracted is not None:
                 offsets.extend(sorted(set(extracted.get(index, ())).difference(offsets)))
         matches.append([(start, end, body[start:end]) for start, end in offsets])
+    if buyer_only:
+        indices = [index for index, message in enumerate(messages) if not message["side"]]
+        messages = [messages[index] for index in indices]
+        texts = [texts[index] for index in indices]
+        matches = [matches[index] for index in indices]
     values = sorted({magnitude(fragment)[0] for group in matches for _, _, fragment in group})
     for index, (body, group) in enumerate(zip(texts, matches)):
         if not group:
             continue
         previous = texts[index - 1] if index else ""
         following = texts[index + 1] if index + 1 < len(texts) else ""
+        if include_bert_context:
+            previous_role = "Продавец" if index and messages[index - 1]["side"] else "Покупатель"
+            following_role = ("Продавец" if index + 1 < len(texts) and messages[index + 1]["side"]
+                              else "Покупатель")
+            nearby = "\n".join(
+                f"{role}: {message}" for role, message in (
+                    (previous_role, previous[-150:]), (following_role, following[:110])
+                ) if message
+            )
+            for distance in range(2, min(index, bert_history) + 1):
+                position = index - distance
+                earlier = texts[position]
+                if earlier:
+                    role = "Продавец" if messages[position]["side"] else "Покупатель"
+                    line = f"Ранее ({distance} реплики назад), {role}: {earlier[-120:]}"
+                    nearby = "\n".join(part for part in (nearby, line) if part)
         for start, end, fragment in group:
             before, after = body[:start], body[end:]
             value, unit = magnitude(fragment)
@@ -144,14 +166,19 @@ def candidates(row, extracted=None, include_regex=True, include_context=False):
                     f"next: {following[:180]}"
                 )
                 features.append(re.sub(r"\d+", "0", context))
+            if include_bert_context:
+                focus = f"Покупатель: {before[-115:]} [ {fragment} ] {after[:115]}"
+                features.append((focus, nearby))
             yield fragment, features
 
 
-def build(rows, extracted=None, include_regex=True, include_context=False):
+def build(rows, extracted=None, include_regex=True, include_context=False,
+          include_bert_context=False, buyer_only=False, bert_history=1):
     features, labels, fragments, boundaries = [], [], [], [0]
     for row in rows:
         row_spans = extracted.get(row["chat_id"], {}) if extracted is not None else None
-        for fragment, feature in candidates(row, row_spans, include_regex, include_context):
+        for fragment, feature in candidates(row, row_spans, include_regex, include_context,
+                                            include_bert_context, buyer_only, bert_history):
             features.append(feature)
             fragments.append(fragment)
             labels.append(int(fragment == row.get("target") and fragment != NONE))
@@ -217,6 +244,28 @@ def report(name, scores):
           f"macro-F1={sum(scores.values()) / len(scores):.4f}", flush=True)
 
 
+def write_predictions(rows, ranked, thresholds, path):
+    ids = [row["chat_id"] for row in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate chat_id in test.csv")
+    if len(ranked) != len(ids):
+        raise ValueError("One prediction per test chat is required")
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["chat_id", "target_price"])
+        for row, (score, fragment) in zip(rows, ranked, strict=True):
+            target = fragment if score >= thresholds[row["vertical"]] else NONE
+            writer.writerow([row["chat_id"], target])
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        output = list(reader)
+        if (reader.fieldnames != ["chat_id", "target_price"]
+                or [row["chat_id"] for row in output] != ids
+                or any(not row["target_price"] for row in output)):
+            raise ValueError(f"Invalid prediction file: {path}")
+    print(f"Wrote {len(output)} predictions to {path}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("Данные_для_кандидатов"))
@@ -243,24 +292,7 @@ def main():
     report("Per-vertical thresholds", evaluate(val, val_ranked, thresholds))
     print("Thresholds", thresholds, flush=True)
 
-    test_ranked = best_candidates(model, build(test))
-    ids = [row["chat_id"] for row in test]
-    if len(set(ids)) != len(ids):
-        raise ValueError("Duplicate chat_id in test.csv")
-    with args.output.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(["chat_id", "target_price"])
-        for row, (score, fragment) in zip(test, test_ranked):
-            target = fragment if score >= thresholds[row["vertical"]] else NONE
-            writer.writerow([row["chat_id"], target])
-    with args.output.open(encoding="utf-8", newline="") as stream:
-        reader = csv.DictReader(stream)
-        output = list(reader)
-        if (reader.fieldnames != ["chat_id", "target_price"]
-                or [row["chat_id"] for row in output] != ids
-                or any(not row["target_price"] for row in output)):
-            raise ValueError("Invalid answer.csv")
-    print(f"Wrote {len(output)} predictions to {args.output}", flush=True)
+    write_predictions(test, best_candidates(model, build(test)), thresholds, args.output)
 
 
 if __name__ == "__main__":
